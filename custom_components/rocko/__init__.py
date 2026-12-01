@@ -1,5 +1,6 @@
 """The rocko integration: the rocko media daemon as the cameras' WebRTC provider."""
 
+import asyncio
 from dataclasses import dataclass
 import logging
 
@@ -12,7 +13,15 @@ from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
 from .connection import Endpoint, RemoteDaemon, RockoConnection
-from .const import CONF_BINARY, CONF_MODE, CONF_SOCKET, DOMAIN, MODE_REMOTE, MODE_SPAWN
+from .const import (
+    CLEANUP_TIMEOUT,
+    CONF_BINARY,
+    CONF_MODE,
+    CONF_SOCKET,
+    DOMAIN,
+    MODE_REMOTE,
+    MODE_SPAWN,
+)
 from .issues import async_delete_sandbox_issues, async_update_sandbox_issues
 from .priority import async_register_first_webrtc_provider
 from .provider import DATA_HANDOVER, RockoWebRTCProvider, stream_id_for
@@ -112,14 +121,21 @@ async def async_remove_entry(hass: HomeAssistant, entry: RockoConfigEntry) -> No
         client = RemoteDaemon.from_entry_data(hass, entry.data).client()
     else:
         client = RockoClient(entry.data[CONF_SOCKET])
+    # Removal waits for this, and no pings watch the connection: a daemon
+    # that stops answering must not hold it forever.
     try:
-        await client.connect()
-        try:
+        async with asyncio.timeout(CLEANUP_TIMEOUT):
+            await client.connect()
             streams = await client.stream.list()
             for stream_id in sorted(camera_streams & streams.streams.keys()):
                 await client.stream.delete(stream_id=stream_id)
                 _LOGGER.debug("Deleted stream %s", stream_id)
-        finally:
-            await client.close()
     except RockoError as err:
         _LOGGER.warning("Could not delete the cameras' streams from rocko: %s", err)
+    except TimeoutError:
+        _LOGGER.warning(
+            "Could not delete the cameras' streams from rocko: no answer within %s s",
+            CLEANUP_TIMEOUT,
+        )
+    finally:
+        await client.close()

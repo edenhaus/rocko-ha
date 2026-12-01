@@ -1,5 +1,7 @@
 """Tests for setting up and unloading the rocko integration."""
 
+import asyncio
+from typing import Any
 from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
@@ -25,6 +27,11 @@ from .conftest import (
     MockClients,
     async_setup_camera,
 )
+
+
+async def _hang(*args: Any, **kwargs: Any) -> None:
+    """Never answer."""
+    await asyncio.Event().wait()
 
 
 async def test_setup_and_unload(
@@ -173,6 +180,32 @@ async def test_remove_cannot_connect(
     mock_clients.connect_errors = [CannotConnectError("refused")]
     assert await hass.config_entries.async_remove(init_integration.entry_id)
     assert "Could not delete the cameras' streams from rocko: refused" in caplog.text
+    mock_clients.last.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("hanging", ["connect", "list", "delete"])
+async def test_remove_timeout(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    camera: MockCamera,
+    mock_clients: MockClients,
+    caplog: pytest.LogCaptureFixture,
+    hanging: str,
+) -> None:
+    """A daemon that stops answering on removal is given up on, logged and closed."""
+
+    def _configure(client: MagicMock) -> None:
+        method = client if hanging == "connect" else client.stream
+        getattr(method, hanging).side_effect = _hang
+
+    mock_clients.configure = [_configure]
+    with patch("custom_components.rocko.CLEANUP_TIMEOUT", 0.01):
+        assert await hass.config_entries.async_remove(init_integration.entry_id)
+    assert (
+        "Could not delete the cameras' streams from rocko: no answer within 0.01 s"
+        in caplog.text
+    )
+    mock_clients.last.close.assert_awaited_once()
 
 
 async def test_remove_spawned(

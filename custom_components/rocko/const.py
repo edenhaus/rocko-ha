@@ -39,6 +39,8 @@ CLIENT_NAME: Final = "Home Assistant"
 PAIRING_TIMEOUT: Final = 30
 """Seconds pairing with a remote daemon, or the check after it, may take."""
 
+CLEANUP_TIMEOUT: Final = 30
+"""Seconds removing an entry may spend deleting the cameras' streams from the daemon."""
 CONNECT_TIMEOUT: Final = 10
 """Seconds opening the control connection, up to the daemon's `info`, may take."""
 PING_INTERVAL: Final = 10
