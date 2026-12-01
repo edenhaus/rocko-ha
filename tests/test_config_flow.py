@@ -56,6 +56,8 @@ from .conftest import (
     MockClients,
 )
 
+OTHER_PAIRING_CODE = f"ROCKO1-{'e1' * 32}-{'6f' * 16}"
+"""A well-formed pairing code other than `PAIRING_CODE`."""
 REMOTE_INPUT = {
     CONF_HOST: REMOTE_HOST,
     CONF_PORT: REMOTE_PORT,
@@ -457,14 +459,19 @@ async def test_remote_pairing_errors(
         (RuntimeError("boom"), "unknown"),
     ],
 )
-@pytest.mark.usefixtures("mock_pair", "mock_generate_identity")
 async def test_remote_connect_errors(
     hass: HomeAssistant,
     mock_clients: MockClients,
+    mock_pair: AsyncMock,
+    mock_generate_identity: MagicMock,
     error: BaseException,
     reason: str,
 ) -> None:
-    """A paired daemon that does not answer as rocko shows an error and is closed."""
+    """A paired daemon that does not answer as rocko shows an error and is closed.
+
+    The same input then checks it again with the identity already paired,
+    whose code is used up, instead of pairing again.
+    """
     result = await _start_remote(hass)
     mock_clients.connect_errors = [error]
     result = await hass.config_entries.flow.async_configure(
@@ -472,12 +479,61 @@ async def test_remote_connect_errors(
     )
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": reason}
+    assert _suggested(result, CONF_PAIRING_CODE) == PAIRING_CODE
     mock_clients.last.close.assert_awaited_once()
 
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], REMOTE_INPUT
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == REMOTE_DATA
+    mock_generate_identity.assert_called_once()
+    mock_pair.assert_awaited_once()
+    assert len(mock_clients.remote_calls) == 2
+    assert mock_clients.remote_calls[1] == mock_clients.remote_calls[0]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {CONF_HOST: "192.0.2.21"},
+        {CONF_PORT: REMOTE_PORT + 1},
+        {CONF_PAIRING_CODE: OTHER_PAIRING_CODE},
+    ],
+)
+async def test_remote_connect_error_then_other_input_pairs_again(
+    hass: HomeAssistant,
+    mock_clients: MockClients,
+    mock_pair: AsyncMock,
+    mock_generate_identity: MagicMock,
+    changed: dict[str, Any],
+) -> None:
+    """After a failed check, input naming another host, port or code pairs anew."""
+    result = await _start_remote(hass)
+    mock_clients.connect_errors = [CannotConnectError("refused")]
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], REMOTE_INPUT
+    )
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    user_input = {**REMOTE_INPUT, **changed}
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], user_input
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == {
+        **REMOTE_DATA,
+        CONF_HOST: user_input[CONF_HOST],
+        CONF_PORT: user_input[CONF_PORT],
+    }
+    assert mock_generate_identity.call_count == 2
+    assert mock_pair.await_args_list[1] == call(
+        user_input[CONF_HOST],
+        user_input[CONF_PORT],
+        PairingCode.parse(user_input[CONF_PAIRING_CODE]),
+        IDENTITY,
+        session=async_get_clientsession(hass),
+    )
 
 
 async def _hang(*args: Any, **kwargs: Any) -> None:
@@ -509,6 +565,14 @@ async def test_remote_timeout(
     assert result["errors"] == {"base": "timeout_connect"}
     if hanging == "connect":
         mock_clients.last.close.assert_awaited_once()
+
+    # Paired before the check timed out: checked again, not paired again.
+    mock_pair.side_effect = None
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], REMOTE_INPUT
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert mock_pair.await_count == (1 if hanging == "connect" else 2)
 
 
 @pytest.mark.parametrize("entry_fixture", ["mock_config_entry", "mock_spawn_entry"])

@@ -107,13 +107,12 @@ async def _async_check_socket(path: str) -> str | None:
 
 async def _async_pair(
     hass: HomeAssistant, host: str, port: int, code: str
-) -> dict[str, Any]:
-    """Pair a new identity with the daemon at `host`:`port`, then connect once.
+) -> RemoteDaemon:
+    """Pair a new identity with the daemon at `host`:`port`; the daemon, so paired.
 
-    Returns the entry's data: the identity, the daemon's certificate and
-    where it listens; the pairing code is used up and not kept. Raises what
-    `PairingCode.parse`, `pair` and `RockoClient.connect` raise, and
-    `TimeoutError` when the daemon takes longer than `PAIRING_TIMEOUT`.
+    The daemon enrolls the identity and uses up the code. Raises what
+    `PairingCode.parse` and `pair` raise, and `TimeoutError` when the daemon
+    takes longer than `PAIRING_TIMEOUT`.
     """
     pairing_code = PairingCode.parse(code)
     identity = await hass.async_add_executor_job(generate_identity, CLIENT_NAME)
@@ -129,21 +128,30 @@ async def _async_pair(
         host,
         port,
     )
-    daemon = RemoteDaemon(host, port, identity, server_certificate, session)
+    return RemoteDaemon(host, port, identity, server_certificate, session)
+
+
+async def _async_check_remote(daemon: RemoteDaemon) -> dict[str, Any]:
+    """Connect once to a paired daemon; the entry's data when it answers.
+
+    The data is the identity, the daemon's certificate and where it listens;
+    the pairing code is not kept. Raises what `RockoClient.connect` raises,
+    and `TimeoutError` when the daemon takes longer than `PAIRING_TIMEOUT`.
+    """
     client = daemon.client()
     try:
         async with asyncio.timeout(PAIRING_TIMEOUT):
             hello = await client.connect()
     finally:
         await client.close()
-    _LOGGER.debug("rocko %s answers at %s:%s", hello.version, host, port)
+    _LOGGER.debug("rocko %s answers at %s:%s", hello.version, daemon.host, daemon.port)
     return {
         CONF_MODE: MODE_REMOTE,
-        CONF_HOST: host,
-        CONF_PORT: port,
-        CONF_CERTIFICATE: identity.certificate,
-        CONF_PRIVATE_KEY: identity.private_key,
-        CONF_SERVER_CERTIFICATE: server_certificate,
+        CONF_HOST: daemon.host,
+        CONF_PORT: daemon.port,
+        CONF_CERTIFICATE: daemon.identity.certificate,
+        CONF_PRIVATE_KEY: daemon.identity.private_key,
+        CONF_SERVER_CERTIFICATE: daemon.server_certificate,
     }
 
 
@@ -151,6 +159,15 @@ class RockoConfigFlow(ConfigFlow, domain=DOMAIN):
     """Set up rocko: run it, connect to a running one, or pair with one elsewhere."""
 
     VERSION = 1
+
+    _paired: tuple[tuple[str, int, str], RemoteDaemon] | None = None
+    """The host, port and code last paired, and the daemon they paired.
+
+    Pairing uses up the code, so a check after it that fails (the daemon
+    briefly unreachable, say) is retried with the identity it enrolled
+    instead of pairing again with the spent code. Input that names another
+    host, port or code pairs anew.
+    """
 
     @override
     async def async_step_user(
@@ -222,10 +239,17 @@ class RockoConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             host, port = user_input[CONF_HOST], user_input[CONF_PORT]
+            paired_with = (host, port, user_input[CONF_PAIRING_CODE])
             try:
-                data = await _async_pair(
-                    self.hass, host, port, user_input[CONF_PAIRING_CODE]
-                )
+                if self._paired is not None and self._paired[0] == paired_with:
+                    daemon = self._paired[1]
+                    _LOGGER.debug(
+                        "Checking rocko at %s:%s again, already paired", host, port
+                    )
+                else:
+                    daemon = await _async_pair(self.hass, *paired_with)
+                    self._paired = (paired_with, daemon)
+                data = await _async_check_remote(daemon)
             except InvalidPairingCodeError as err:
                 _LOGGER.debug("Not a pairing code: %s", err)
                 errors[CONF_PAIRING_CODE] = "invalid_pairing_code"
