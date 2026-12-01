@@ -2958,7 +2958,7 @@ wheels = [
 [[package]]
 name = "rocko-client"
 version = "0.0.0"
-source = { git = "https://github.com/edenhaus/rocko-clients?subdirectory=python&rev=81e9eaab6d81efe717b48f1734fb51b7602880ea#81e9eaab6d81efe717b48f1734fb51b7602880ea" }
+source = { git = "https://github.com/edenhaus/rocko-clients?subdirectory=python&rev=9e9906840a8158b25388a1e6c8a9a27908e5b0e9#9e9906840a8158b25388a1e6c8a9a27908e5b0e9" }
 dependencies = [
     { name = "aiohttp" },
     { name = "cryptography" },
@@ -2989,7 +2989,7 @@ dev = [
     { name = "mypy", specifier = "==2.4.0" },
     { name = "pytest-homeassistant-custom-component", specifier = "==0.13.375" },
     { name = "pyturbojpeg", specifier = "==1.8.3" },
-    { name = "rocko-client", git = "https://github.com/edenhaus/rocko-clients?subdirectory=python&rev=81e9eaab6d81efe717b48f1734fb51b7602880ea" },
+    { name = "rocko-client", git = "https://github.com/edenhaus/rocko-clients?subdirectory=python&rev=9e9906840a8158b25388a1e6c8a9a27908e5b0e9" },
     { name = "ruff", specifier = "==0.17.3" },
 ]
 

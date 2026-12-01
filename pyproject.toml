@@ -32,8 +32,10 @@ package = false
 
 # TEMPORARY: rocko-client 0.1.0 before its release on PyPI, from the commit it is
 # released from. Replace with "rocko-client==0.1.0" above once it is published.
+# For now the head of edenhaus/rocko-clients#53 (a cancelled connect leaves nothing
+# open); replace with main's commit once it is merged.
 [tool.uv.sources]
-rocko-client = { git = "https://github.com/edenhaus/rocko-clients", rev = "81e9eaab6d81efe717b48f1734fb51b7602880ea", subdirectory = "python" }
+rocko-client = { git = "https://github.com/edenhaus/rocko-clients", rev = "9e9906840a8158b25388a1e6c8a9a27908e5b0e9", subdirectory = "python" }
 
 # The ruff rules are Home Assistant core's (its pyproject.toml), so the
 # integration can move into core unchanged.
