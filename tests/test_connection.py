@@ -1,20 +1,30 @@
 """Tests for supervising the connection to rocko."""
 
 import asyncio
+from collections.abc import Generator
 from datetime import timedelta
 import logging
-from unittest.mock import MagicMock
+from pathlib import Path
+import shutil
+import tempfile
+from typing import Any
+from unittest.mock import MagicMock, patch
 
+from aiohttp import web
 from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
+import pytest_socket
 from rocko_client import CannotConnectError, ConnectionClosedError
+from rocko_client.version import WS_PATH
 
 from custom_components.rocko.connection import RockoConnection, reconnect_delay
+from custom_components.rocko.const import CONF_MODE, CONF_SOCKET, DOMAIN, MODE_CONNECT
 from custom_components.rocko.server import RockoServerError
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 
@@ -34,6 +44,24 @@ async def spawned(
     assert await hass.config_entries.async_setup(mock_spawn_entry.entry_id)
     await hass.async_block_till_done()
     return mock_spawn_entry
+
+
+@pytest.fixture
+def socket_dir() -> Generator[Path]:
+    """A short private directory for a socket path (macOS caps them at 104 bytes).
+
+    Connecting to a Unix socket is allowed too, which Home Assistant's test
+    plugin blocks with every host but 127.0.0.1.
+    """
+    pytest_socket.socket_allow_hosts(["127.0.0.1"], allow_unix_socket=True)
+    path = Path(tempfile.mkdtemp(prefix="rocko-ha-"))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+async def _hang(*args: Any, **kwargs: Any) -> None:
+    """Never answer."""
+    await asyncio.Event().wait()
 
 
 def _connection(entry: MockConfigEntry) -> RockoConnection:
@@ -352,3 +380,85 @@ async def test_remote_connection_closed_reconnects(
     assert mock_clients.remote_calls[2] == mock_clients.remote_calls[0]
     assert mock_clients.paths == []
     assert _connection(mock_remote_entry).client is mock_clients.last
+
+
+@pytest.mark.parametrize("hanging", ["connect", "info"])
+async def test_setup_timeout(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_clients: MockClients,
+    hanging: str,
+) -> None:
+    """A daemon that does not greet, or answer `info`, in time makes setup retry."""
+    mock_clients.configure = [
+        lambda client: setattr(getattr(client, hanging), "side_effect", _hang)
+    ]
+    mock_config_entry.add_to_hass(hass)
+    with patch("custom_components.rocko.connection.CONNECT_TIMEOUT", 0.01):
+        assert not await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    assert mock_config_entry.state is ConfigEntryState.SETUP_RETRY
+    assert (
+        mock_config_entry.reason
+        == "Could not connect to rocko: no answer within 0.01 s"
+    )
+    if hanging == "info":
+        mock_clients.last.close.assert_awaited_once()
+
+
+async def test_reconnect_timeout(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_clients: MockClients,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A reconnect the daemon does not answer in time fails and is retried later."""
+    caplog.set_level(logging.DEBUG)
+    mock_clients.configure = [lambda client: setattr(client.info, "side_effect", _hang)]
+    with patch("custom_components.rocko.connection.CONNECT_TIMEOUT", 0.01):
+        mock_clients.last.closed.set_result(None)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert len(mock_clients.clients) == 2
+    mock_clients.last.close.assert_awaited_once()
+    assert _connection(init_integration).client is None
+    assert "Reconnect attempt 1 failed: no answer within 0.01 s" in caplog.text
+    assert "Reconnecting to rocko in 1 s" in caplog.text
+
+
+async def test_setup_daemon_that_never_greets(
+    hass: HomeAssistant, socket_dir: Path
+) -> None:
+    """A socket that upgrades but never sends `hello` times out, and is let go.
+
+    The real client against a real socket: the connection the timeout gave
+    up on is closed, not left open behind the retry.
+    """
+    disconnected = asyncio.Event()
+
+    async def _silent(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for _ in ws:
+            pass
+        disconnected.set()
+        return ws
+
+    app = web.Application()
+    app.router.add_get(WS_PATH, _silent)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    path = socket_dir / "rocko.sock"
+    await web.UnixSite(runner, str(path)).start()
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="rocko",
+        data={CONF_MODE: MODE_CONNECT, CONF_SOCKET: str(path)},
+    )
+    entry.add_to_hass(hass)
+    try:
+        with patch("custom_components.rocko.connection.CONNECT_TIMEOUT", 0.1):
+            assert not await hass.config_entries.async_setup(entry.entry_id)
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        async with asyncio.timeout(1):
+            await disconnected.wait()
+    finally:
+        await runner.cleanup()

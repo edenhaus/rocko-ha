@@ -8,10 +8,11 @@ started or stopped here.
 There is one connection for the daemon's whole life. It is pinged every
 `PING_INTERVAL` seconds; a ping without a pong within `PING_TIMEOUT`, a
 closed connection or, when Home Assistant runs the daemon, the daemon's exit
-counts as lost. A lost connection is reopened at once and then with a growing
-delay; a spawned daemon is restarted when it exited, did not answer, or a
-reconnect to it failed. Listeners hear of every reconnect, so sessions can be
-adopted again within the daemon's grace period.
+counts as lost; opening one fails when the daemon has not greeted and
+answered `info` within `CONNECT_TIMEOUT`. A lost connection is reopened at
+once and then with a growing delay; a spawned daemon is restarted when it
+exited, did not answer, or a reconnect to it failed. Listeners hear of every
+reconnect, so sessions can be adopted again within the daemon's grace period.
 """
 
 import asyncio
@@ -22,7 +23,7 @@ import logging
 from typing import Any, Self
 
 import aiohttp
-from rocko_client import ClientIdentity, RockoClient, RockoError
+from rocko_client import CannotConnectError, ClientIdentity, RockoClient, RockoError
 from rocko_client.models import InfoResult
 
 from homeassistant.config_entries import ConfigEntry
@@ -35,6 +36,7 @@ from .const import (
     CONF_CERTIFICATE,
     CONF_PRIVATE_KEY,
     CONF_SERVER_CERTIFICATE,
+    CONNECT_TIMEOUT,
     DOMAIN,
     PING_INTERVAL,
     PING_TIMEOUT,
@@ -160,12 +162,20 @@ class RockoConnection:
             client = endpoint.client()
         else:
             client = RockoClient(endpoint)
-        await client.connect()
+        # A daemon that accepts the connection and then says nothing would
+        # otherwise hold setup, or this reconnect attempt, forever: pings
+        # only start once it is open.
         try:
-            info = await client.info()
-        except BaseException:
-            await client.close()
-            raise
+            async with asyncio.timeout(CONNECT_TIMEOUT):
+                await client.connect()
+                try:
+                    info = await client.info()
+                except BaseException:
+                    await client.close()
+                    raise
+        except TimeoutError as err:
+            msg = f"no answer within {CONNECT_TIMEOUT} s"
+            raise CannotConnectError(msg) from err
         return client, info
 
     @callback
