@@ -469,8 +469,9 @@ async def test_remote_connect_errors(
 ) -> None:
     """A paired daemon that does not answer as rocko shows an error and is closed.
 
-    The same input then checks it again with the identity already paired,
-    whose code is used up, instead of pairing again.
+    The same input, the code pasted again with other whitespace around it,
+    then checks it again with the identity already paired, whose code is
+    used up, instead of pairing again.
     """
     result = await _start_remote(hass)
     mock_clients.connect_errors = [error]
@@ -483,7 +484,7 @@ async def test_remote_connect_errors(
     mock_clients.last.close.assert_awaited_once()
 
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], REMOTE_INPUT
+        result["flow_id"], {**REMOTE_INPUT, CONF_PAIRING_CODE: f" {PAIRING_CODE}\n"}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"] == REMOTE_DATA

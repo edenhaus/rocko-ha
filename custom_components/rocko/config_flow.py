@@ -106,15 +106,14 @@ async def _async_check_socket(path: str) -> str | None:
 
 
 async def _async_pair(
-    hass: HomeAssistant, host: str, port: int, code: str
+    hass: HomeAssistant, host: str, port: int, pairing_code: PairingCode
 ) -> RemoteDaemon:
     """Pair a new identity with the daemon at `host`:`port`; the daemon, so paired.
 
-    The daemon enrolls the identity and uses up the code. Raises what
-    `PairingCode.parse` and `pair` raise, and `TimeoutError` when the daemon
-    takes longer than `PAIRING_TIMEOUT`.
+    The daemon enrolls the identity and uses up the code. Raises what `pair`
+    raises, and `TimeoutError` when the daemon takes longer than
+    `PAIRING_TIMEOUT`.
     """
-    pairing_code = PairingCode.parse(code)
     identity = await hass.async_add_executor_job(generate_identity, CLIENT_NAME)
     session = async_get_clientsession(hass)
     async with asyncio.timeout(PAIRING_TIMEOUT):
@@ -160,13 +159,14 @@ class RockoConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
-    _paired: tuple[tuple[str, int, str], RemoteDaemon] | None = None
+    _paired: tuple[tuple[str, int, PairingCode], RemoteDaemon] | None = None
     """The host, port and code last paired, and the daemon they paired.
 
     Pairing uses up the code, so a check after it that fails (the daemon
     briefly unreachable, say) is retried with the identity it enrolled
-    instead of pairing again with the spent code. Input that names another
-    host, port or code pairs anew.
+    instead of pairing again with the spent code. The code is compared as
+    parsed, so pasting it again with other whitespace around it is the same
+    input; input that names another host, port or code pairs anew.
     """
 
     @override
@@ -239,8 +239,12 @@ class RockoConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             host, port = user_input[CONF_HOST], user_input[CONF_PORT]
-            paired_with = (host, port, user_input[CONF_PAIRING_CODE])
             try:
+                paired_with = (
+                    host,
+                    port,
+                    PairingCode.parse(user_input[CONF_PAIRING_CODE]),
+                )
                 if self._paired is not None and self._paired[0] == paired_with:
                     daemon = self._paired[1]
                     _LOGGER.debug(
