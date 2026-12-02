@@ -1,5 +1,6 @@
 """The rocko integration: the rocko media daemon as the cameras' WebRTC provider."""
 
+import asyncio
 from dataclasses import dataclass
 import logging
 
@@ -11,8 +12,16 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 
-from .connection import RockoConnection
-from .const import CONF_BINARY, CONF_MODE, CONF_SOCKET, DOMAIN, MODE_SPAWN
+from .connection import Endpoint, RemoteDaemon, RockoConnection
+from .const import (
+    CLEANUP_TIMEOUT,
+    CONF_BINARY,
+    CONF_MODE,
+    CONF_SOCKET,
+    DOMAIN,
+    MODE_REMOTE,
+    MODE_SPAWN,
+)
 from .issues import async_delete_sandbox_issues, async_update_sandbox_issues
 from .priority import async_register_first_webrtc_provider
 from .provider import DATA_HANDOVER, RockoWebRTCProvider, stream_id_for
@@ -34,9 +43,11 @@ type RockoConfigEntry = ConfigEntry[RockoData]
 
 async def async_setup_entry(hass: HomeAssistant, entry: RockoConfigEntry) -> bool:
     """Connect to rocko, or run it, and register it as the WebRTC provider."""
-    endpoint: str | RockoServer
+    endpoint: Endpoint
     if entry.data[CONF_MODE] == MODE_SPAWN:
         endpoint = RockoServer(hass, entry.data[CONF_BINARY])
+    elif entry.data[CONF_MODE] == MODE_REMOTE:
+        endpoint = RemoteDaemon.from_entry_data(hass, entry.data)
     else:
         endpoint = entry.data[CONF_SOCKET]
     connection = RockoConnection(hass, entry, endpoint)
@@ -86,7 +97,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RockoConfigEntry) -> boo
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: RockoConfigEntry) -> bool:
-    """Unload the entry; a daemon Home Assistant runs is stopped."""
+    """Unload the entry; a daemon Home Assistant runs is stopped, any other runs on."""
     data = entry.runtime_data
     # A daemon that keeps running keeps the sessions for its grace period,
     # so the next entry can adopt them.
@@ -106,15 +117,25 @@ async def async_remove_entry(hass: HomeAssistant, entry: RockoConfigEntry) -> No
         stream_id_for(entity_id)
         for entity_id in hass.states.async_entity_ids(CAMERA_DOMAIN)
     }
-    client = RockoClient(entry.data[CONF_SOCKET])
+    if entry.data[CONF_MODE] == MODE_REMOTE:
+        client = RemoteDaemon.from_entry_data(hass, entry.data).client()
+    else:
+        client = RockoClient(entry.data[CONF_SOCKET])
+    # Removal waits for this, and no pings watch the connection: a daemon
+    # that stops answering must not hold it forever.
     try:
-        await client.connect()
-        try:
+        async with asyncio.timeout(CLEANUP_TIMEOUT):
+            await client.connect()
             streams = await client.stream.list()
             for stream_id in sorted(camera_streams & streams.streams.keys()):
                 await client.stream.delete(stream_id=stream_id)
                 _LOGGER.debug("Deleted stream %s", stream_id)
-        finally:
-            await client.close()
     except RockoError as err:
         _LOGGER.warning("Could not delete the cameras' streams from rocko: %s", err)
+    except TimeoutError:
+        _LOGGER.warning(
+            "Could not delete the cameras' streams from rocko: no answer within %s s",
+            CLEANUP_TIMEOUT,
+        )
+    finally:
+        await client.close()
